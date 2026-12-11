@@ -822,6 +822,23 @@ static void pool_copy_back(vkpool_t *p) {
         a = e;
     }
 }
+// A finalized zero-copy pool keeps its dma-buf mapped instead of being copied back. Copying its bytes into anonymous memory read memory the CPU and the GPU share, whose
+// cache state is the driver's business, while the GPU could still be reading it: Blasphemous 2 lost a bridge's vertices (stretched across the frame) about once a second,
+// and the copies cost 4.7% of the process's CPU besides. Left mapped, the pages hold exactly what the game wrote until something else maps them -- a new pool over the same
+// address, the usual case, which releases the old buffer. Past ZRET_MAX ranges or ZRET_BYTES the oldest goes back through pool_copy_back, as before, so a game that frees
+// pools it never reuses cannot hold the GPU's memory for good
+enum { ZRET_MAX = 24, ZRET_BYTES = 256 << 20 };
+static vkpool_t g_zret[ZRET_MAX]; static int g_nzret; static uint64_t g_zret_bytes;
+static void zret_mapped(uint64_t lo, uint64_t hi) {   // this range is mapped again: the retained pages there are replaced, and the buffer behind them let go
+    for (int i = 0; i < g_nzret; ) { if (g_zret[i].hi <= lo || g_zret[i].lo >= hi) { i++; continue; } g_zret_bytes -= g_zret[i].hi - g_zret[i].lo; g_zret[i] = g_zret[--g_nzret]; }
+}
+static void zret_keep(vkpool_t *p) {   // a pool that goes: its pages stay on its buffer, as above
+    zret_mapped(p->lo, p->hi);
+    while (g_nzret >= ZRET_MAX || (g_nzret && g_zret_bytes + (p->hi - p->lo) > ZRET_BYTES)) {   // (the oldest goes back, as it always did)
+        g_zret_bytes -= g_zret[0].hi - g_zret[0].lo; pool_copy_back(&g_zret[0]); memmove(g_zret, g_zret + 1, (size_t)(--g_nzret) * sizeof *g_zret);
+    }
+    g_zret[g_nzret++] = *p; g_zret_bytes += p->hi - p->lo;
+}
 // Pools over ZC_CHUNK are made of chunks of at most that size, each a pool entry with an AHardwareBuffer of its own: the Adreno 830's gralloc allocator service
 // (vendor.qti.hardware.display.allocator-service, snapalloc) aborts on a BLOB of 812 MB ("ubsan: mul-overflow" in SnapConstraintManager::AlignmentToAlignedConstraints),
 // and the whole Android UI restarts with it; 400 MB ones work (13 Sentinels: Aegis Rim's 0x32c00000-byte pool). A range across two chunks has no buffer (vk_pool_of)
@@ -967,6 +984,7 @@ static void pool_add_one(const void *mem, uint64_t size, uint64_t base, uint64_t
     pthread_rwlock_unlock(&g_pool_mu);
     if (!inner) pthread_mutex_unlock(&g_nest_mu);
     int zc = ((uintptr_t)mem & 0xfff) || (size & 0xfff) ? -3 : zc_off() ? -4 : zc_over(end - base) ? -5 : lazy ? (p->lazy = 1, 0) : pool_zero_copy(p, (uint8_t *)mem, size, 0, NULL);
+    if (!zc) zret_mapped(p->lo, p->hi);   // a new pool over a range a finalized one left mapped replaces those pages: the old buffer goes
     if (zc) {
         static int said; if (!said++) VKLOG("[RED] memory pool %p +%#llx could not be zero-copy (%d): a GPU copy is refreshed before each submission (slow)", mem, (unsigned long long)size, zc);
         const char *e = getenv("DM_VK_POOL_CACHED"); int cached = e && atoi(e);
@@ -1070,7 +1088,7 @@ void mtl_pool_del(const void *mem) {
         if (!inner) pthread_mutex_unlock(&g_nest_mu);
         uint64_t t0 = pool_ns();
         if (window) { }   // (the virtual range goes with its reservation: vpool_drop unmaps it)
-        else if (p.zero_copy) pool_copy_back(&p);
+        else if (p.zero_copy) zret_keep(&p);   // (left mapped, not copied; see zret_keep)
         else if (p.left) copy_back((uint8_t *)(uintptr_t)p.lo, p.left);   // a lazy pool's pages that a failed try left on a dropped buffer (zc_unplace)
         if (inner) pthread_mutex_unlock(&g_nest_mu);
         if (inlazy) pthread_mutex_unlock(&g_lazy_mu);
